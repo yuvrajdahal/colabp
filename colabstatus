@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""colabstatus - GPU status table across all colabp profiles.
+
+usage: colabstatus            # table for every profile in ~/.colab-profiles
+       colabstatus colab1 ... # only the given profiles
+"""
+import json
+import os
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+
+REAL_HOME = os.path.expanduser("~")
+PROFILES_DIR = os.path.join(REAL_HOME, ".colab-profiles")
+
+
+def worker():
+    """Runs inside one profile's isolated env; prints JSON to stdout."""
+    import logging
+    import urllib.parse
+    import urllib.request
+    from urllib.parse import urljoin
+
+    logging.disable(logging.CRITICAL)
+    from colab_cli.common import state
+    from colab_cli.client import TUN_ENDPOINT
+
+    out = {}
+    client = state.client
+    ccu = client._issue_request(urljoin(client.colab_domain, f"{TUN_ENDPOINT}/ccu-info"), schema=dict)
+    out["rate"] = ccu.get("consumptionRateHourly", 0)
+    out["count"] = ccu.get("assignmentsCount", 0)
+    out["balance"] = ccu.get("currentBalance", 0)
+    out["eligible"] = ccu.get("eligibleGpus", [])
+    q = ccu.get("freeCcuQuotaInfo") or {}
+    out["quota"] = q.get("remainingTokens")
+    out["refill"] = q.get("nextRefillTimestampSec")
+
+    out["sessions"] = [
+        f"{a.accelerator.value}" for a in client.list_assignments()
+    ]
+
+    # email, cached per profile
+    cache = os.path.expanduser("~/.colabstatus-email")
+    email = None
+    if os.path.exists(cache):
+        email = open(cache).read().strip()
+    if not email:
+        from google.auth.transport.requests import Request
+        creds = client.session.credentials
+        creds.refresh(Request())
+        qs = urllib.parse.urlencode({"access_token": creds.token})
+        with urllib.request.urlopen(f"https://oauth2.googleapis.com/tokeninfo?{qs}", timeout=15) as r:
+            email = json.load(r).get("email", "?")
+        with open(cache, "w") as f:
+            f.write(email)
+    out["email"] = email
+    print(json.dumps(out))
+
+
+def probe(profile):
+    root = os.path.join(PROFILES_DIR, profile)
+    if not os.path.exists(os.path.join(root, ".local/share/python_keyring")):
+        return profile, {"error": "not signed in"}
+    env = dict(os.environ)
+    env.update(
+        HOME=root,
+        XDG_CONFIG_HOME=f"{root}/.config",
+        XDG_DATA_HOME=f"{root}/.local/share",
+        PYTHON_KEYRING_BACKEND="keyrings.alt.file.PlaintextKeyring",
+    )
+    try:
+        p = subprocess.run(
+            [sys.executable, __file__, "--worker"],
+            env=env, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+        )
+        line = (p.stdout.strip().splitlines() or [""])[-1]
+        if p.returncode != 0 or not line.startswith("{"):
+            err = (p.stderr.strip().splitlines() or ["failed"])[-1]
+            return profile, {"error": err[:60]}
+        return profile, json.loads(line)
+    except subprocess.TimeoutExpired:
+        return profile, {"error": "timeout"}
+
+
+def main():
+    from rich.console import Console
+    from rich.table import Table
+
+    profiles = sys.argv[1:] or sorted(
+        d for d in os.listdir(PROFILES_DIR) if os.path.isdir(os.path.join(PROFILES_DIR, d))
+    ) if os.path.isdir(PROFILES_DIR) else []
+    if not profiles:
+        print("No profiles in ~/.colab-profiles. Create one: colabp <name> new")
+        return 1
+
+    console = Console()
+    with console.status("Checking Colab accounts..."):
+        with ThreadPoolExecutor(max_workers=len(profiles)) as ex:
+            results = dict(ex.map(probe, profiles))
+
+    t = Table(title="Colab GPU status", header_style="bold")
+    for col in ("Profile", "Account", "Status", "Running", "Rate/hr", "Free quota", "Refill", "Can use"):
+        t.add_column(col)
+
+    running = idle = 0
+    for p in profiles:
+        r = results[p]
+        if "error" in r:
+            t.add_row(p, "-", f"[red]error: {r['error']}[/]", "-", "-", "-", "-", "-")
+            continue
+        sess = r["sessions"]
+        if sess:
+            status = "[green]● GPU running[/]" if any(s != "NONE" for s in sess) else "[green]● CPU running[/]"
+            running += 1
+        elif r["count"]:
+            status = "[yellow]● busy (browser/stale)[/]"
+            running += 1
+        else:
+            status = "[cyan]○ free slot[/]"
+            idle += 1
+        refill = (
+            datetime.fromtimestamp(r["refill"]).strftime("%H:%M %d %b") if r.get("refill") else "-"
+        )
+        t.add_row(
+            p,
+            r["email"].split("@")[0],
+            status,
+            ", ".join(sess) or "-",
+            f"{r['rate']:.2f}",
+            str(r["quota"] or "-"),
+            refill,
+            ",".join(r["eligible"]) or "-",
+        )
+
+    console.print(t)
+    console.print(
+        f"[bold]{running}[/] in use, [bold]{idle}[/] free slot(s) of {len(profiles)} accounts. "
+        "Free slot ≠ GPU guaranteed: try [italic]colabp <profile> new --gpu T4[/] (fails fast if none)."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--worker"]:
+        worker()
+    else:
+        sys.exit(main())
