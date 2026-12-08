@@ -6,9 +6,9 @@
 set -uo pipefail
 command -v kaggle >/dev/null || { echo "kagglestatus: kaggle CLI not found" >&2; exit 127; }
 
-if ! user="$(kaggle config view 2>/dev/null | sed -n 's/^- *username: *//p; s/^username: *//p' | head -n1)" || [[ -z "$user" ]]; then
-  user="${KAGGLE_USERNAME:-}"
-fi
+user="$(kaggle config view 2>/dev/null | sed -n 's/^- *username: *//p' | head -n1)"
+[[ "$user" == None ]] && user=""   # `config view` prints None when unset
+user="${KAGGLE_USERNAME:-$user}"
 [[ -n "$user" ]] || { echo "Not signed in. Run: kaggle auth login" >&2; exit 1; }
 
 if [[ $# -gt 0 ]]; then

@@ -49,9 +49,11 @@ esac
 # Kaggle derives the slug from the title, so keep them the same.
 base="$(basename "${file%.*}")"
 slug="$(printf '%s' "${name:-$base}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g')"
-[[ ${#slug} -ge 5 ]] || slug="$slug-run"   # Kaggle wants 5+ characters
+[[ ${#slug} -ge 5 ]] || slug="$slug-run"   # Kaggle titles are 5-50 characters
+slug="${slug:0:50}"; slug="${slug%-}"
 
 user="$(kaggle config view 2>/dev/null | sed -n 's/^- *username: *//p; s/^username: *//p' | head -n1)"
+[[ "$user" == None ]] && user=""   # `config view` prints None when unset
 user="${KAGGLE_USERNAME:-$user}"
 [[ -n "$user" ]] || die "not signed in. Run: kaggle auth login"
 id="$user/$slug"
@@ -91,13 +93,23 @@ fi
 
 # Poll until the run leaves the queue.
 echo "[kagglerun] waiting (Ctrl-C stops waiting, not the run)"
-last=""
+last="" fails=0
 while :; do
   s="$(kaggle kernels status "$id" 2>&1 || true)"
-  state="$(grep -oiE 'complete|error|cancel[a-z]*|running|queued' <<<"$s" | head -n1 | tr '[:upper:]' '[:lower:]')"
-  [[ "$state" != "$last" ]] && echo "[kagglerun] $(date +%H:%M) ${state:-$s}"
+  # The CLI prints: <id> has status "KernelWorkerStatus.COMPLETE". Read only
+  # that, so an error message from a dropped request is not taken as the run's.
+  state="$(sed -n 's/.* has status "\([^"]*\)".*/\1/p' <<<"$s" | head -n1)"
+  state="$(tr '[:upper:]' '[:lower:]' <<<"${state##*.}")"
+  if [[ -z "$state" ]]; then
+    fails=$((fails + 1))
+    echo "[kagglerun] status check failed ($fails/10): $(tail -n1 <<<"$s")" >&2
+    [[ $fails -lt 10 ]] || die "gave up checking; the run may still be going: kagglestatus $slug"
+    sleep 30; continue
+  fi
+  fails=0
+  [[ "$state" != "$last" ]] && echo "[kagglerun] $(date +%H:%M) $state"
   last="$state"
-  case "$state" in complete|error|cancel*) break ;; esac
+  case "$state" in complete|error|cancel_*) break ;; esac
   sleep 30
 done
 
