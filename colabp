@@ -1,9 +1,26 @@
 #!/usr/bin/env bash
 # usage: colabp <profile> <colab args...>
+#        colabp kaggle <run|status|login|kaggle args...>
 # Runs colab-cli with an isolated HOME + file keyring per Google account.
 # Session creation fails fast on 503/limit (no retries). Override with
 # COLAB_CLI_ASSIGN_RETRIES=3 colabp ... if you want retries back.
 set -uo pipefail
+
+# `colabp kaggle ...` drives your (single) Kaggle account instead of Colab:
+#   colabp kaggle run <file.py|.ipynb> [--gpu|--tpu|--cpu ...]  -> kagglerun
+#   colabp kaggle status [name]                                 -> kagglestatus
+#   colabp kaggle login                                         -> kaggle auth login
+#   colabp kaggle <anything else>                               -> kaggle <args>
+if [[ "${1:-}" == kaggle ]]; then
+  shift
+  case "${1:-}" in
+    run) shift; exec kagglerun "$@" ;;
+    status) shift; exec kagglestatus "$@" ;;
+    login) shift; exec kaggle auth login "$@" ;;
+    ""|-h|--help) sed -n '/^# `colabp kaggle/,/^#   colabp kaggle <any/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) exec kaggle "$@" ;;
+  esac
+fi
 colab_bin="${COLAB_BIN:-$(command -v colab)}" || { echo "colabp: colab CLI not found (uv tool install google-colab-cli --with keyrings-alt)" >&2; exit 127; }
 p="${1:?usage: colabp <profile> <colab args...>}"; shift
 root="$HOME/.colab-profiles/$p"
