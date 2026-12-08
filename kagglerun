@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# kagglerun - run a local .py or .ipynb on a Kaggle GPU, wait, fetch output.
+#
+# usage: kagglerun <file.py|file.ipynb> [options]
+#   --gpu            GPU T4 x2 (default)
+#   --tpu            TPU v5e-8 instead of a GPU
+#   --cpu            no accelerator
+#   --name NAME      kernel name on Kaggle (default: the file name)
+#   --data OWNER/DS  attach a Kaggle dataset (repeatable)
+#   --no-internet    run without internet
+#   --timeout SECS   stop the run after SECS (Kaggle's 12h cap still applies)
+#   --no-wait        push and return; check later with: kagglestatus <name>
+#   --out DIR        where output lands (default: ./kaggle-output/<name>)
+#
+# The kernel is private. Re-running the same name pushes a new version.
+set -euo pipefail
+
+die() { echo "kagglerun: $*" >&2; exit 1; }
+command -v kaggle >/dev/null || die "kaggle CLI not found (uv tool install kaggle --with six)"
+
+file="" acc="NvidiaTeslaT4" gpu=true tpu=false name="" internet=true
+timeout="" wait=true out="" data=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --gpu) acc="NvidiaTeslaT4" gpu=true tpu=false ;;
+    --tpu) acc="TpuV5E8" gpu=false tpu=true ;;
+    --cpu) acc="" gpu=false tpu=false ;;
+    --name) name="${2:?--name needs a value}"; shift ;;
+    --data) data+=("${2:?--data needs OWNER/DATASET}"); shift ;;
+    --no-internet) internet=false ;;
+    --timeout) timeout="${2:?--timeout needs seconds}"; shift ;;
+    --no-wait) wait=false ;;
+    --out) out="${2:?--out needs a folder}"; shift ;;
+    -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -*) die "unknown option: $1" ;;
+    *) [[ -z "$file" ]] || die "only one file"; file="$1" ;;
+  esac
+  shift
+done
+[[ -n "$file" ]] || die "usage: kagglerun <file.py|file.ipynb> [--gpu|--tpu|--cpu] ..."
+[[ -f "$file" ]] || die "no such file: $file"
+
+case "$file" in
+  *.ipynb) kind=notebook ;;
+  *.py) kind=script ;;
+  *) die "need a .py or .ipynb file" ;;
+esac
+
+# Kaggle derives the slug from the title, so keep them the same.
+base="$(basename "${file%.*}")"
+slug="$(printf '%s' "${name:-$base}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g')"
+[[ ${#slug} -ge 5 ]] || slug="$slug-run"   # Kaggle wants 5+ characters
+
+user="$(kaggle config view 2>/dev/null | sed -n 's/^- *username: *//p; s/^username: *//p' | head -n1)"
+user="${KAGGLE_USERNAME:-$user}"
+[[ -n "$user" ]] || die "not signed in. Run: kaggle auth login"
+id="$user/$slug"
+
+stage="$(mktemp -d)"
+trap 'rm -rf "$stage"' EXIT
+cp "$file" "$stage/"
+datasets_json="$(printf '%s\n' "${data[@]+"${data[@]}"}" | python3 -c 'import json,sys; print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))')"
+python3 - "$stage/kernel-metadata.json" <<EOF
+import json, sys
+json.dump({
+  "id": "$id",
+  "title": "$slug",
+  "code_file": "$(basename "$file")",
+  "language": "python",
+  "kernel_type": "$kind",
+  "is_private": True,
+  "enable_gpu": $( $gpu && echo True || echo False ),
+  "enable_tpu": $( $tpu && echo True || echo False ),
+  "enable_internet": $( $internet && echo True || echo False ),
+  "dataset_sources": $datasets_json,
+  "competition_sources": [],
+  "kernel_sources": [],
+}, open(sys.argv[1], "w"), indent=2)
+EOF
+
+push=(kaggle kernels push -p "$stage")
+[[ -n "$acc" ]] && push+=(--accelerator "$acc")
+[[ -n "$timeout" ]] && push+=(--timeout "$timeout")
+echo "[kagglerun] pushing $id (${acc:-CPU})"
+"${push[@]}"
+
+if ! $wait; then
+  echo "[kagglerun] running. Check: kagglestatus $slug"
+  exit 0
+fi
+
+# Poll until the run leaves the queue.
+echo "[kagglerun] waiting (Ctrl-C stops waiting, not the run)"
+last=""
+while :; do
+  s="$(kaggle kernels status "$id" 2>&1 || true)"
+  state="$(grep -oiE 'complete|error|cancel[a-z]*|running|queued' <<<"$s" | head -n1 | tr '[:upper:]' '[:lower:]')"
+  [[ "$state" != "$last" ]] && echo "[kagglerun] $(date +%H:%M) ${state:-$s}"
+  last="$state"
+  case "$state" in complete|error|cancel*) break ;; esac
+  sleep 30
+done
+
+out="${out:-./kaggle-output/$slug}"
+mkdir -p "$out"
+kaggle kernels output "$id" -p "$out" >/dev/null 2>&1 || true
+echo "[kagglerun] output in $out"
+ls -1 "$out" | sed 's/^/  /'
+[[ "$state" == complete ]] || { echo "[kagglerun] run ended: $state. Logs: kaggle kernels logs $id" >&2; exit 1; }

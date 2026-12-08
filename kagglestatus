@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# kagglestatus - GPU/TPU hours left this week and your recent runs.
+#
+# usage: kagglestatus          # quota + your 10 most recent kernels
+#        kagglestatus <name>   # status of one kernel (yours)
+set -uo pipefail
+command -v kaggle >/dev/null || { echo "kagglestatus: kaggle CLI not found" >&2; exit 127; }
+
+if ! user="$(kaggle config view 2>/dev/null | sed -n 's/^- *username: *//p; s/^username: *//p' | head -n1)" || [[ -z "$user" ]]; then
+  user="${KAGGLE_USERNAME:-}"
+fi
+[[ -n "$user" ]] || { echo "Not signed in. Run: kaggle auth login" >&2; exit 1; }
+
+if [[ $# -gt 0 ]]; then
+  id="$1"; [[ "$id" == */* ]] || id="$user/$id"
+  kaggle kernels status "$id"
+  exit $?
+fi
+
+echo "== Quota ($user)"
+kaggle quota
+echo
+echo "== Recent kernels"
+kaggle kernels list --mine --sort-by dateRun --page-size 10

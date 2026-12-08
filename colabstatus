@@ -84,6 +84,27 @@ def probe(profile):
         return profile, {"error": "timeout"}
 
 
+def kaggle_quota():
+    """Your Kaggle GPU/TPU hours this week, from `kaggle quota -v` (CSV)."""
+    import csv
+    import shutil
+    if not shutil.which("kaggle"):
+        return None
+    try:
+        p = subprocess.run(
+            ["kaggle", "quota", "-v"], capture_output=True, text=True,
+            timeout=60, stdin=subprocess.DEVNULL,
+        )
+    except subprocess.TimeoutExpired:
+        return {"error": "timeout"}
+    rows = [r for r in csv.DictReader(p.stdout.splitlines()) if r.get("resource")]
+    if p.returncode != 0 or not rows:
+        msg = "not signed in (colabp kaggle login)" if "uthenticat" in p.stdout + p.stderr \
+            else ((p.stderr or p.stdout).strip().splitlines() or ["failed"])[-1][:60]
+        return {"error": msg}
+    return {"rows": rows}
+
+
 def main():
     from rich.console import Console
     from rich.table import Table
@@ -97,8 +118,10 @@ def main():
 
     console = Console()
     with console.status("Checking Colab accounts..."):
-        with ThreadPoolExecutor(max_workers=len(profiles)) as ex:
+        with ThreadPoolExecutor(max_workers=len(profiles) + 1) as ex:
+            kaggle_future = ex.submit(kaggle_quota)
             results = dict(ex.map(probe, profiles))
+            kaggle = kaggle_future.result()
 
     t = Table(title="Colab GPU status", header_style="bold")
     for col in ("Profile", "Account", "Status", "Running", "Rate/hr", "Free quota", "Refill", "Can use"):
@@ -135,6 +158,28 @@ def main():
         )
 
     console.print(t)
+    if kaggle is not None:
+        k = Table(title="Kaggle quota (this week)", header_style="bold")
+        for col in ("Resource", "Used", "Remaining", "Total", "Refresh"):
+            k.add_column(col)
+        if "error" in kaggle:
+            k.add_row("-", "-", f"[red]{kaggle['error']}[/]", "-", "-")
+        else:
+            for r in kaggle["rows"]:
+                left = r.get("remaining", "-")
+                try:
+                    colour = "green" if float(left.rstrip("h")) > 1 else "red"
+                except ValueError:
+                    colour = "white"
+                refresh = r.get("refreshAt", "")
+                try:
+                    refresh = datetime.fromisoformat(refresh).astimezone().strftime("%H:%M %d %b")
+                except ValueError:
+                    pass
+                k.add_row(r["resource"], r.get("used", "-"), f"[{colour}]{left}[/]",
+                          r.get("total", "-"), refresh or "-")
+        console.print(k)
+
     console.print(
         f"[bold]{running}[/] in use, [bold]{idle}[/] free slot(s) of {len(profiles)} accounts. "
         "Free slot ≠ GPU guaranteed: try [italic]colabp <profile> new --gpu T4[/] (fails fast if none)."

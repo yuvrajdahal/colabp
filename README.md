@@ -5,7 +5,8 @@ Run multiple Google Colab accounts side by side from the terminal.
 `colabp` wraps [`google-colab-cli`](https://pypi.org/project/google-colab-cli/) and gives each
 Google account its own isolated profile (separate `HOME`, config dir and file keyring), so you can
 sign in to several accounts and start sessions on any of them. `colabstatus` shows a GPU and quota
-table across all profiles.
+table across all profiles, plus your Kaggle quota. `colabp kaggle ...` runs scripts and notebooks
+on Kaggle GPUs.
 
 ## Install
 
@@ -32,6 +33,24 @@ colabstatus colab1 colab2      # only these profiles
 ```
 
 Profiles live in `~/.colab-profiles/<profile>` (mode 700).
+
+### Kaggle
+
+`colabp kaggle ...` drives your Kaggle account through the official
+[`kaggle`](https://github.com/Kaggle/kaggle-cli) CLI (install it with
+`uv tool install kaggle --with six`). Kaggle allows one account per person, so
+there are no Kaggle profiles: it is always your single signed-in account.
+
+```bash
+colabp kaggle login                    # one-time browser sign-in
+colabp kaggle run train.py             # run on GPU T4 x2, wait, download output to ./kaggle-output/<name>
+colabp kaggle run train.ipynb --tpu    # TPU v5e-8 (also: --cpu, --data OWNER/DATASET, --no-wait, --timeout SECS)
+colabp kaggle status                   # GPU/TPU hours left this week + your recent runs
+colabp kaggle datasets list -s mnist   # anything else is passed to `kaggle`
+```
+
+`kagglerun` and `kagglestatus` are also installed as standalone commands.
+`colabstatus` adds a Kaggle quota table under the Colab one when the `kaggle` CLI is installed.
 
 ### Fail-fast session creation
 
